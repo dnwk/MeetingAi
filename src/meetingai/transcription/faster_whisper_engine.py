@@ -43,9 +43,9 @@ class FasterWhisperEngine(TranscriptionEngine):
         self._model_ref = _normalize_whisper_model_ref(config.model_name)
         self._local_only = local_only
         self._cpu_fallback_used = False
-        preferred_device = os.environ.get("MEETINGAI_WHISPER_DEVICE", "cpu").strip().lower()
+        preferred_device = os.environ.get("MEETINGAI_WHISPER_DEVICE", "auto").strip().lower()
         if preferred_device not in {"cpu", "cuda", "auto"}:
-            preferred_device = "cpu"
+            preferred_device = "auto"
         self._preferred_device = preferred_device
 
         # Enforce offline behavior so model loading never contacts Hugging Face.

@@ -1,5 +1,6 @@
 import logging
 import json
+import multiprocessing as mp
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,31 @@ from meetingai.services.pipeline import ProcessingPipeline
 from meetingai.summary.ollama_runtime import ensure_ollama_running
 
 logger = logging.getLogger(__name__)
+
+
+def _post_process_session_worker(
+    config_payload: dict,
+    app_name: str,
+    started_at_iso: str,
+    ended_at_iso: str,
+    audio_path_str: str,
+    live_transcript: str,
+) -> None:
+    configure_logging()
+    worker_logger = logging.getLogger(__name__)
+    try:
+        cfg = AppConfig.from_dict(config_payload)
+        pipeline = ProcessingPipeline(cfg)
+        pipeline.process_session(
+            app_name=app_name,
+            started_at=datetime.fromisoformat(started_at_iso),
+            ended_at=datetime.fromisoformat(ended_at_iso),
+            audio_file=Path(audio_path_str),
+            precomputed_transcript=live_transcript,
+        )
+        worker_logger.info("Post-processing completed for audio: %s", audio_path_str)
+    except Exception:
+        worker_logger.exception("Post-processing worker failed for audio: %s", audio_path_str)
 
 
 class MeetingAiApplication:
@@ -51,12 +77,12 @@ class MeetingAiApplication:
         self._active_app_name = ""
         self._started_at: Optional[datetime] = None
         self._audio_path: Optional[Path] = None
-        self._processing_lock = threading.Lock()
         self._settings_lock = threading.Lock()
         self._settings_open = threading.Event()
         self._lifecycle_lock = threading.Lock()
         self._icon: Optional[pystray.Icon] = None
         self._live_caption_service: Optional[LiveCaptionService] = None
+        self._post_process_processes: list[mp.Process] = []
 
     def run(self) -> None:
         if self._config.summary.enabled and self._config.summary.engine.strip().lower() == "ollama":
@@ -101,6 +127,7 @@ class MeetingAiApplication:
 
         with self._lifecycle_lock:
             try:
+                self._prune_post_process_processes()
                 if self._status.state == AppState.RECORDING:
                     return
 
@@ -185,15 +212,28 @@ class MeetingAiApplication:
                 self._update_tray_icon(is_recording=False, title="MeetingAi - Error")
                 return
 
-            self._status.set_state(AppState.PROCESSING, "Processing transcript and summary")
             logger.info("Starting post-processing for audio: %s", output_audio)
-            self._process_async(app_name, started_at, ended_at, output_audio, live_transcript)
+
+            self._start_post_process_process(
+                app_name=app_name,
+                started_at=started_at,
+                ended_at=ended_at,
+                audio_path=output_audio,
+                live_transcript=live_transcript,
+            )
+
+            if self._config.monitoring_enabled:
+                self._status.set_state(AppState.MONITORING, "Monitoring active (post-processing in background)")
+                self._update_tray_icon(is_recording=False, title="MeetingAi - Monitoring")
+            else:
+                self._status.set_state(AppState.DISABLED, "Monitoring disabled (post-processing in background)")
+                self._update_tray_icon(is_recording=False, title="MeetingAi - Disabled")
         except Exception:
             self._status.set_state(AppState.ERROR, "Failed while stopping recording")
             self._update_tray_icon(is_recording=False, title="MeetingAi - Error")
             logger.exception("Unhandled exception during stop/finalize")
 
-    def _process_async(
+    def _start_post_process_process(
         self,
         app_name: str,
         started_at: datetime,
@@ -201,28 +241,30 @@ class MeetingAiApplication:
         audio_path: Path,
         live_transcript: str,
     ) -> None:
-        try:
-            with self._processing_lock:
-                self._pipeline.process_session(
-                    app_name,
-                    started_at,
-                    ended_at,
-                    audio_path,
-                    precomputed_transcript=live_transcript,
-                )
-            logger.info("Post-processing completed for audio: %s", audio_path)
-        except Exception:
-            self._status.set_state(AppState.ERROR, "Post-processing failed")
-            self._update_tray_icon(is_recording=False, title="MeetingAi - Error")
-            logger.exception("Unhandled exception during post-processing")
-            return
+        self._prune_post_process_processes()
+        proc = mp.Process(
+            target=_post_process_session_worker,
+            args=(
+                self._config.to_dict(),
+                app_name,
+                started_at.isoformat(timespec="seconds"),
+                ended_at.isoformat(timespec="seconds"),
+                str(audio_path),
+                live_transcript,
+            ),
+            daemon=True,
+            name="meetingai-post-process",
+        )
+        proc.start()
+        self._post_process_processes.append(proc)
+        logger.info("Post-processing dispatched to process pid=%s for audio: %s", proc.pid, audio_path)
 
-        if self._config.monitoring_enabled:
-            self._status.set_state(AppState.MONITORING, "Monitoring active")
-            self._update_tray_icon(is_recording=False, title="MeetingAi - Monitoring")
-        else:
-            self._status.set_state(AppState.DISABLED, "Monitoring disabled")
-            self._update_tray_icon(is_recording=False, title="MeetingAi - Disabled")
+    def _prune_post_process_processes(self) -> None:
+        alive: list[mp.Process] = []
+        for proc in self._post_process_processes:
+            if proc.is_alive():
+                alive.append(proc)
+        self._post_process_processes = alive
 
     def _enable_monitoring(self, icon: object, item: object) -> None:
         self._config.monitoring_enabled = True
