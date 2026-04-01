@@ -12,6 +12,7 @@ dependencies = []
 
 [project.scripts]
 meetingai-download-parakeet = "meetingai.tools.download_parakeet:main"
+meetingai-enable-cuda = "meetingai.tools.enable_cuda:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

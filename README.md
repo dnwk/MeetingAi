@@ -75,6 +75,18 @@ pip install -r requirements-parakeet.txt
 pip install -e .
 ```
 
+Optional CUDA check and torch switch helper:
+
+```powershell
+meetingai-enable-cuda --cuda-tag cu124
+```
+
+Dry run example:
+
+```powershell
+meetingai-enable-cuda --cuda-tag cu124 --dry-run
+```
+
 2. Pre-download model during setup (so first run is faster):
 
 ```powershell

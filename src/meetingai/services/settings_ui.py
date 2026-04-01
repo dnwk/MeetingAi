@@ -1,6 +1,8 @@
 import copy
 import importlib
 import threading
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import ttk
 from tkinter import messagebox
@@ -157,6 +159,7 @@ def edit_settings_dialog(config: AppConfig) -> AppConfig | None:
     speaker_gain_var = tk.StringVar(value=str(updated.recording.speaker_gain))
     microphone_devices, speaker_devices = _get_cached_audio_device_names()
     model_download_in_progress = False
+    cuda_setup_in_progress = False
 
     notebook = ttk.Notebook(root)
     notebook.grid(row=0, column=0, padx=8, pady=8, sticky="nsew")
@@ -361,7 +364,7 @@ def edit_settings_dialog(config: AppConfig) -> AppConfig | None:
 
     def download_missing_models() -> None:
         nonlocal model_download_in_progress
-        if model_download_in_progress:
+        if model_download_in_progress or cuda_setup_in_progress:
             return
 
         targets = [
@@ -450,6 +453,64 @@ def edit_settings_dialog(config: AppConfig) -> AppConfig | None:
 
         threading.Thread(target=worker, daemon=True, name="settings-model-download").start()
 
+    def configure_cuda_for_parakeet() -> None:
+        nonlocal cuda_setup_in_progress
+        if model_download_in_progress or cuda_setup_in_progress:
+            return
+
+        cuda_setup_in_progress = True
+        _set_model_download_ui_busy(True, "Checking CUDA / installing CUDA PyTorch...")
+
+        def worker() -> None:
+            success = False
+            stdout = ""
+            stderr = ""
+            try:
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "meetingai.tools.enable_cuda",
+                    "--cuda-tag",
+                    "cu124",
+                ]
+                result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+                success = result.returncode == 0
+                stdout = (result.stdout or "").strip()
+                stderr = (result.stderr or "").strip()
+            except Exception as exc:
+                stderr = str(exc)
+
+            def finish() -> None:
+                nonlocal cuda_setup_in_progress
+                cuda_setup_in_progress = False
+                _set_model_download_ui_busy(False)
+
+                lines: list[str] = []
+                if stdout:
+                    lines.append(stdout)
+                if stderr:
+                    if lines:
+                        lines.append("")
+                    lines.append("stderr:")
+                    lines.append(stderr)
+
+                details = "\n".join(lines).strip() or "No output from CUDA setup command."
+                if details:
+                    print("[CUDA Setup] Begin")
+                    print(details)
+                    print("[CUDA Setup] End")
+
+                if success:
+                    model_download_status_var.set("CUDA check/setup completed.")
+                    messagebox.showinfo("CUDA Setup", "Process completed.")
+                else:
+                    model_download_status_var.set("CUDA setup finished with issues.")
+                    messagebox.showwarning("CUDA Setup", "Process completed with issues. Check CLI/log output.")
+
+            root.after(0, finish)
+
+        threading.Thread(target=worker, daemon=True, name="settings-cuda-setup").start()
+
     def on_engine_changed(_event: object = None) -> None:
         refresh_transcription_model_options()
 
@@ -465,6 +526,16 @@ def edit_settings_dialog(config: AppConfig) -> AppConfig | None:
     tk.Button(model_actions, text="Download Missing Models", command=download_missing_models, width=24).pack(
         side=tk.LEFT, padx=(8, 0)
     )
+    row_t += 1
+
+    cuda_actions = tk.Frame(transcription_tab)
+    cuda_actions.grid(row=row_t, column=1, padx=8, pady=(0, 6), sticky="w")
+    tk.Button(
+        cuda_actions,
+        text="Enable CUDA For Parakeet",
+        command=configure_cuda_for_parakeet,
+        width=24,
+    ).pack(side=tk.LEFT)
     row_t += 1
 
     tk.Label(transcription_tab, textvariable=model_download_status_var, anchor="w", width=52, fg="#666666").grid(
