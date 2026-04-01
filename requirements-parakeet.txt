@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# Optional dependencies for Parakeet-TDT transcription backend.
+# Install with: pip install -r requirements-parakeet.txt
+nemo_toolkit[asr]

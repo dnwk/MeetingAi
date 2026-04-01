@@ -1,0 +1,65 @@
+Metadata-Version: 2.4
+Name: meetingai
+Version: 0.1.0
+Summary: Windows tray meeting recorder with local AI transcription and summarization
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+
+# MeetingAi
+
+MeetingAi is a Windows tray application that automatically records microphone and speaker audio when meeting apps are active, transcribes speech locally, and generates local AI summaries.
+
+## Current implementation status
+
+This repository contains the first implementation baseline:
+
+- Tray app with Start/Stop/Enable/Disable controls.
+- Config persistence with JSON file.
+- Trigger monitor for configurable app-based auto-start.
+- Dual audio capture (mic plus speaker loopback) using `soundcard`.
+- Local transcription via `faster-whisper`.
+- Local summarization via an `Ollama` server.
+
+## Quick start
+
+1. Create and activate a Python virtual environment.
+2. Install dependencies:
+
+```powershell
+pip install -r requirements.txt
+pip install -e .
+```
+
+Ollama summary backend setup:
+
+1. Install Ollama and start the service.
+2. Pull your model, for example:
+
+```powershell
+ollama pull llama3.2:3b
+```
+
+3. Run the app:
+
+```powershell
+python -m meetingai.main
+```
+
+## Configuration file
+
+The app writes config to:
+
+- `%APPDATA%/MeetingAi/config.json`
+
+Update the following keys to enable AI features:
+
+- `transcription.model_name`
+- `summary.enabled`
+- `summary.engine` (`ollama`)
+- `summary.ollama_endpoint` (for `ollama`, default `http://localhost:11434`)
+- `summary.ollama_model` (for `ollama`, for example `llama3.2:3b`)
+
+## Notes
+
+- This is a baseline implementation for iterative hardening.
+- Some Windows audio-session detection details are conservative in this first pass.

@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+
+# Runtime/output artifacts
+recordings/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Local config/state
+.env
