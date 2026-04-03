@@ -72,7 +72,15 @@ class FasterWhisperEngine(TranscriptionEngine):
                     + "', local_files_only=False)\") and then retry."
                 ) from exc
 
-            raise
+            if self._preferred_device != "cpu" and self._is_missing_cuda_runtime_error(exc):
+                logger.warning(
+                    "CUDA runtime unavailable while initializing faster-whisper (%s). Falling back to CPU.",
+                    exc,
+                )
+                self._model = self._build_model(device="cpu", compute_type="int8")
+                self._cpu_fallback_used = True
+            else:
+                raise
 
     def _build_model(self, device: str, compute_type: str) -> WhisperModel:
         return WhisperModel(

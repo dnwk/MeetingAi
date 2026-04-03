@@ -44,6 +44,66 @@ Bundled ffmpeg (optional):
 - If ffmpeg binaries are present in `bin/` (for example `bin/ffmpeg.exe`), MeetingAi auto-adds that folder to `PATH` at startup.
 - It also checks `ffmpeg/bin/` and `ffmpeg/` as fallback bundled locations.
 
+## Optimal runtime requirements
+
+MeetingAi can run in CPU-only mode, but best transcription performance is achieved when GPU acceleration is available.
+
+Core requirements:
+
+- Windows 10 or 11 (64-bit)
+- Python virtual environment with project dependencies installed
+- ffmpeg available (system install or bundled in project)
+- For summaries: Ollama service running locally
+
+GPU requirements for best transcription speed:
+
+- NVIDIA GPU with a recent driver (`nvidia-smi` must work)
+- CUDA Toolkit 12.x installed
+- cuDNN 8 runtime installed (required DLL: `cudnn_ops_infer64_8.dll`)
+- Microsoft Visual C++ Redistributable 2015-2022 (x64)
+
+Important compatibility note:
+
+- The DLL error `Could not locate cudnn_ops_infer64_8.dll` means CUDA was requested but cuDNN 8 runtime DLLs were not found in process library paths.
+- cuDNN 9 does not provide `cudnn_ops_infer64_8.dll`; if that DLL is required, install cuDNN 8 matching your CUDA major version.
+
+Recommended environment variable:
+
+- Keep `MEETINGAI_WHISPER_DEVICE=auto` so faster-whisper uses CUDA when available and falls back safely to CPU only when CUDA runtime is unavailable.
+
+## Verify GPU prerequisites
+
+Run these checks in the same terminal and Python environment used to launch MeetingAi:
+
+```powershell
+python -c "import sys; print(sys.executable)"
+nvidia-smi
+where cudnn_ops_infer64_8.dll
+python -c "import torch; print(torch.cuda.is_available())"
+python -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cuda', compute_type='float16'); print('faster-whisper CUDA OK')"
+```
+
+Expected outcomes:
+
+- `nvidia-smi` prints GPU and driver info
+- `where cudnn_ops_infer64_8.dll` returns at least one path
+- `torch.cuda.is_available()` prints `True`
+- the faster-whisper probe prints `faster-whisper CUDA OK`
+
+If the cuDNN DLL is missing:
+
+1. Install cuDNN 8 for your CUDA version.
+2. Add the cuDNN `bin` directory to `PATH` (or copy cuDNN files into your CUDA Toolkit folders).
+3. Ensure CUDA Toolkit `bin` is also on `PATH`.
+4. Restart terminal, then rerun the checks above.
+
+Example for current PowerShell session:
+
+```powershell
+$env:Path = "C:\path\to\cudnn\bin;" + $env:Path
+$env:Path = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.x\bin;" + $env:Path
+```
+
 ## Install transcription backends
 
 MeetingAi supports two local transcription backends. You can install one or both.
