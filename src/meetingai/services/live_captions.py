@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 from collections import deque
+from dataclasses import asdict, fields
 
 import numpy as np
 import soundfile as sf
@@ -41,6 +42,21 @@ def _get_stop_timeout_seconds(engine_name: str) -> float:
     return 20.0
 
 
+def _get_transcribe_call_timeout_seconds(engine_name: str) -> float:
+    env_value = os.environ.get("MEETINGAI_LIVE_CAPTION_TRANSCRIBE_TIMEOUT_SECONDS", "").strip()
+    if env_value:
+        try:
+            value = float(env_value)
+            if value > 0:
+                return value
+        except Exception:
+            pass
+
+    if engine_name in {"parakeet_tdt", "parakeet"}:
+        return 45.0
+    return 15.0
+
+
 def _normalize_whisper_model_ref(model_name: str) -> str:
     raw = (model_name or "").strip()
     if not raw:
@@ -52,6 +68,12 @@ def _normalize_whisper_model_ref(model_name: str) -> str:
         return raw[len(prefix) :]
 
     return raw
+
+
+def _transcription_config_from_payload(config_payload: dict[str, Any]) -> TranscriptionConfig:
+    allowed = {f.name for f in fields(TranscriptionConfig)}
+    filtered = {k: v for k, v in config_payload.items() if k in allowed}
+    return TranscriptionConfig(**filtered)
 
 
 def _run_caption_overlay_process(msg_queue: Any) -> None:
@@ -130,6 +152,240 @@ def _run_caption_overlay_process(msg_queue: Any) -> None:
     root.mainloop()
 
 
+def _normalize_parakeet_output_item(item: object) -> str:
+    if isinstance(item, str):
+        return item
+    text = getattr(item, "text", None)
+    if isinstance(text, str):
+        return text
+    if isinstance(item, dict):
+        for key in ("text", "pred_text", "prediction"):
+            value = item.get(key)
+            if isinstance(value, str):
+                return value
+    return str(item)
+
+
+def _parakeet_transcribe_paths_with_fallback(model: Any, paths: list[str]) -> list[object]:
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            return model.transcribe(audio=paths, batch_size=1)
+        except TypeError:
+            pass
+
+        try:
+            return model.transcribe(paths2audio_files=paths, batch_size=1)
+        except TypeError:
+            return model.transcribe(paths, batch_size=1)
+
+
+def _run_caption_transcriber_process(
+    config_payload: dict,
+    sample_rate: int,
+    request_queue: Any,
+    response_queue: Any,
+) -> None:
+    engine = "faster_whisper"
+    model: Any = None
+    language: str | None = None
+
+    try:
+        cfg = _transcription_config_from_payload(config_payload)
+        engine = (cfg.live_caption_engine.strip().lower() or cfg.engine.strip().lower() or "faster_whisper")
+        language = None if cfg.language == "auto" else cfg.language
+
+        if engine in {"parakeet_tdt", "parakeet"}:
+            model_name = (cfg.live_caption_model_name or cfg.model_name).strip() or "nvidia/parakeet-tdt-0.6b-v2"
+            prepare_parakeet_runtime()
+            from nemo.collections.asr.models import ASRModel  # type: ignore[import-not-found]
+
+            model = ASRModel.from_pretrained(model_name=model_name)
+        else:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            model_ref = _normalize_whisper_model_ref(cfg.live_caption_model_name or cfg.model_name)
+            model = WhisperModel(
+                model_ref,
+                compute_type=cfg.compute_type,
+                local_files_only=True,
+            )
+    except Exception as exc:
+        response_queue.put({"type": "init_error", "error": str(exc)})
+        return
+
+    response_queue.put({"type": "ready"})
+
+    while True:
+        try:
+            msg = request_queue.get()
+        except Exception:
+            break
+
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("type") == "stop":
+            break
+        if msg.get("type") != "transcribe":
+            continue
+
+        req_id = int(msg.get("id", 0))
+        audio_arr = np.asarray(msg.get("audio"), dtype=np.float32)
+
+        try:
+            if engine in {"parakeet_tdt", "parakeet"}:
+                tmp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                        tmp_path = Path(tmp.name)
+                    sf.write(str(tmp_path), audio_arr.astype(np.float32), sample_rate)
+                    outputs = _parakeet_transcribe_paths_with_fallback(model, [str(tmp_path)])
+                    text = ""
+                    if outputs:
+                        text = _normalize_parakeet_output_item(outputs[0]).strip()
+                    response_queue.put({"type": "result", "id": req_id, "engine": engine, "text": text})
+                finally:
+                    if tmp_path is not None:
+                        try:
+                            tmp_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+            else:
+                segments, _ = model.transcribe(
+                    audio_arr,
+                    language=language,
+                    vad_filter=True,
+                    condition_on_previous_text=True,
+                )
+                payload: list[tuple[float, float, str]] = []
+                for seg in segments:
+                    seg_text = (seg.text or "").strip()
+                    if not seg_text:
+                        continue
+                    payload.append((float(seg.start), float(seg.end), seg_text))
+                response_queue.put({"type": "result", "id": req_id, "engine": engine, "segments": payload})
+        except Exception as exc:
+            response_queue.put({"type": "result", "id": req_id, "engine": engine, "error": str(exc)})
+
+
+class LiveCaptionTranscriberProcess:
+    def __init__(self, config: TranscriptionConfig, sample_rate: int) -> None:
+        self._config_payload = asdict(config)
+        self._sample_rate = sample_rate
+        self._request_queue: Any | None = None
+        self._response_queue: Any | None = None
+        self._process: mp.Process | None = None
+        self._next_id = 1
+
+    def start(self, init_timeout_seconds: float = 20.0) -> None:
+        if self._process and self._process.is_alive():
+            return
+
+        self._request_queue = mp.Queue(maxsize=16)
+        self._response_queue = mp.Queue(maxsize=16)
+        self._process = mp.Process(
+            target=_run_caption_transcriber_process,
+            args=(self._config_payload, self._sample_rate, self._request_queue, self._response_queue),
+            daemon=True,
+            name="caption-transcriber-process",
+        )
+        self._process.start()
+
+        deadline = time.monotonic() + max(1.0, init_timeout_seconds)
+        while time.monotonic() < deadline:
+            if not self._process.is_alive():
+                raise RuntimeError("Live caption transcriber process exited during startup")
+            try:
+                msg = self._response_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("type") == "ready":
+                return
+            if msg.get("type") == "init_error":
+                raise RuntimeError(f"Live caption transcriber init failed: {msg.get('error', 'unknown error')}")
+
+        raise TimeoutError("Live caption transcriber process did not become ready in time")
+
+    def transcribe(self, audio: np.ndarray, timeout_seconds: float) -> dict[str, Any]:
+        if self._process is None or not self._process.is_alive() or self._request_queue is None or self._response_queue is None:
+            raise RuntimeError("Live caption transcriber process is not running")
+
+        req_id = self._next_id
+        self._next_id += 1
+
+        self._request_queue.put({"type": "transcribe", "id": req_id, "audio": np.asarray(audio, dtype=np.float32)})
+
+        deadline = time.monotonic() + max(0.5, timeout_seconds)
+        while time.monotonic() < deadline:
+            if self._process is not None and not self._process.is_alive():
+                raise RuntimeError("Live caption transcriber process exited during transcription")
+            try:
+                msg = self._response_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+
+            if not isinstance(msg, dict):
+                continue
+            if int(msg.get("id", -1)) != req_id:
+                continue
+            return msg
+
+        raise TimeoutError("Timed out waiting for live caption transcription result")
+
+    def stop(self, join_timeout_seconds: float = 2.0) -> None:
+        if self._request_queue is not None:
+            try:
+                self._request_queue.put_nowait({"type": "stop"})
+            except Exception:
+                pass
+
+        self._terminate_if_needed(join_timeout_seconds=join_timeout_seconds, force=True)
+        self._cleanup_queues()
+
+    def terminate_now(self) -> None:
+        self._terminate_if_needed(join_timeout_seconds=0.2, force=True)
+        self._cleanup_queues()
+
+    def _terminate_if_needed(self, join_timeout_seconds: float, force: bool = False) -> None:
+        proc = self._process
+        if proc is None:
+            return
+
+        if proc.is_alive():
+            proc.join(timeout=max(0.1, join_timeout_seconds))
+        if force and proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=1.0)
+
+        if not proc.is_alive():
+            self._process = None
+
+    def _cleanup_queues(self) -> None:
+        if self._request_queue is not None:
+            try:
+                self._request_queue.close()
+            except Exception:
+                pass
+            try:
+                self._request_queue.join_thread()
+            except Exception:
+                pass
+        if self._response_queue is not None:
+            try:
+                self._response_queue.close()
+            except Exception:
+                pass
+            try:
+                self._response_queue.join_thread()
+            except Exception:
+                pass
+
+        self._request_queue = None
+        self._response_queue = None
+
+
 class LiveCaptionOverlay:
     def __init__(self) -> None:
         self._queue: Any | None = None
@@ -197,6 +453,7 @@ class LiveCaptionService:
         self._recent_lines: deque[str] = deque(maxlen=8)
         self._emitted_tail = ""
         self._model: Any = None
+        self._transcriber: LiveCaptionTranscriberProcess | None = None
         self._engine_name = "faster_whisper"
         self._chunk_index = 0
         self._debug_log_path: Path | None = None
@@ -204,7 +461,9 @@ class LiveCaptionService:
 
     def start(self) -> None:
         self._start_debug_log()
-        self._init_model()
+        self._init_engine_name()
+        self._transcriber = LiveCaptionTranscriberProcess(self._config, self._sample_rate)
+        self._transcriber.start()
         self._overlay.start()
 
         self._running.set()
@@ -237,6 +496,16 @@ class LiveCaptionService:
                 self._thread.join(timeout=0.5)
         if self._thread and self._thread.is_alive():
             logger.warning("Live captions worker did not stop before timeout; returning best-effort transcript")
+            if self._transcriber is not None:
+                logger.warning("Force-terminating live caption transcriber process after stop timeout")
+                self._transcriber.terminate_now()
+            if self._thread and self._thread.is_alive():
+                self._thread.join(timeout=1.0)
+
+        if self._transcriber is not None:
+            self._transcriber.stop(join_timeout_seconds=1.0)
+            self._transcriber = None
+
         self._overlay.stop()
         if self._chunk_lines:
             ordered = [self._chunk_lines[k] for k in sorted(self._chunk_lines.keys()) if self._chunk_lines.get(k, "").strip()]
@@ -282,44 +551,13 @@ class LiveCaptionService:
             except Exception:
                 logger.debug("Failed to write live caption debug log", exc_info=True)
 
-    def _init_model(self) -> None:
+    def _init_engine_name(self) -> None:
         self._engine_name = (
             self._config.live_caption_engine.strip().lower()
             or self._config.engine.strip().lower()
             or "faster_whisper"
         )
-        if self._engine_name in {"parakeet_tdt", "parakeet"}:
-            self._init_parakeet_model()
-            return
-
-        os.environ["HF_HUB_OFFLINE"] = "1"
-        os.environ["TRANSFORMERS_OFFLINE"] = "1"
-
-        model_ref = _normalize_whisper_model_ref(self._config.live_caption_model_name or self._config.model_name)
-        try:
-            self._model = WhisperModel(
-                model_ref,
-                compute_type=self._config.compute_type,
-                local_files_only=True,
-            )
-        except Exception as exc:
-            local_entry_not_found = False
-            try:
-                from huggingface_hub.errors import LocalEntryNotFoundError
-
-                local_entry_not_found = isinstance(exc, LocalEntryNotFoundError)
-            except Exception:
-                local_entry_not_found = False
-
-            if local_entry_not_found:
-                raise RuntimeError(
-                    f"Live captions could not start: Whisper model '{model_ref}' is not available in local cache while offline mode is enabled. "
-                    "Pre-download it once with internet (for example: python -c \"from faster_whisper import WhisperModel; WhisperModel('"
-                    + model_ref
-                    + "', local_files_only=False)\") and retry."
-                ) from exc
-
-            raise
+        self._model = None
 
     def _init_parakeet_model(self) -> None:
         model_name = (self._config.live_caption_model_name or self._config.model_name).strip() or "nvidia/parakeet-tdt-0.6b-v2"
@@ -391,39 +629,52 @@ class LiveCaptionService:
         logger.info("Live caption processing loop exited")
 
     def _transcribe_payload(self, audio: np.ndarray, context_seconds: float, payload_start_sample: int) -> None:
-        if self._model is None or len(audio) == 0:
+        if len(audio) == 0:
+            return
+        if self._transcriber is None:
             return
 
         self._chunk_index += 1
         chunk_id = self._chunk_index
 
-        if self._engine_name in {"parakeet_tdt", "parakeet"}:
-            self._debug_write(
-                f"[CHUNK {chunk_id}] parakeet input_samples={len(audio)} context_s={context_seconds:.3f}"
-            )
-            self._transcribe_payload_parakeet(audio, chunk_id=chunk_id)
-            return
-
-        language = None if self._config.language == "auto" else self._config.language
         try:
-            segments, _ = self._model.transcribe(
+            result = self._transcriber.transcribe(
                 audio,
-                language=language,
-                vad_filter=True,
-                condition_on_previous_text=True,
+                timeout_seconds=_get_transcribe_call_timeout_seconds(self._engine_name),
             )
+
+            if result.get("error"):
+                self._debug_write(f"[CHUNK {chunk_id}] ERROR {result.get('error')}")
+                return
+
+            if self._engine_name in {"parakeet_tdt", "parakeet"}:
+                text = str(result.get("text", "")).strip()
+                prefix = f"[CHUNK {chunk_id}] "
+                if not text:
+                    self._debug_write(f"{prefix}parakeet joined_text=<empty>")
+                    return
+                self._debug_write(f"{prefix}parakeet joined_text={text}")
+                self._emit_transcription_text(text, chunk_id=chunk_id)
+                return
+
+            segments = result.get("segments") or []
             segment_debug: list[str] = []
             segment_payloads: list[tuple[float, float, str]] = []
             max_segment_seconds = 6.0
             for seg in segments:
-                seg_text = seg.text.strip()
+                if not isinstance(seg, (list, tuple)) or len(seg) < 3:
+                    continue
+                seg_start_raw, seg_end_raw, seg_text_raw = seg[0], seg[1], seg[2]
+                seg_text = str(seg_text_raw).strip()
                 if not seg_text:
                     continue
                 # Skip segments fully inside context overlap to avoid repeated captions.
-                if context_seconds > 0.0 and float(seg.end) <= (context_seconds + 0.05):
+                seg_start = float(seg_start_raw)
+                seg_end = float(seg_end_raw)
+                if context_seconds > 0.0 and seg_end <= (context_seconds + 0.05):
                     continue
-                seg_start_abs = (payload_start_sample + int(float(seg.start) * self._sample_rate)) / float(self._sample_rate)
-                seg_end_abs = (payload_start_sample + int(float(seg.end) * self._sample_rate)) / float(self._sample_rate)
+                seg_start_abs = (payload_start_sample + int(seg_start * self._sample_rate)) / float(self._sample_rate)
+                seg_end_abs = (payload_start_sample + int(seg_end * self._sample_rate)) / float(self._sample_rate)
                 if (seg_end_abs - seg_start_abs) > max_segment_seconds:
                     self._debug_write(
                         f"[CHUNK {chunk_id}] drop_segment reason=duration span={seg_end_abs - seg_start_abs:.2f}s"
@@ -462,6 +713,9 @@ class LiveCaptionService:
                     end_sec=seg_end_abs,
                     chunk_id=chunk_id,
                 )
+        except TimeoutError:
+            logger.warning("Live caption transcription timed out for chunk %s", chunk_id)
+            self._debug_write(f"[CHUNK {chunk_id}] ERROR transcription timeout")
         except Exception:
             logger.exception("Live caption transcription failed")
             self._debug_write(f"[CHUNK {chunk_id}] ERROR transcription failed")
