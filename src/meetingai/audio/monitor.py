@@ -278,10 +278,24 @@ class MicUsageMonitor:
         return sessions_with_device
 
     def _get_available_capture_device_names(self) -> set[str]:
+        names: set[str] = set()
+
+        # Primary source: soundcard device list (same naming domain as Audio tab selection UI).
+        try:
+            sc_mod = importlib.import_module("soundcard")
+            for mic in sc_mod.all_microphones(include_loopback=False):
+                mic_name = _normalize_text(getattr(mic, "name", ""))
+                if mic_name:
+                    names.add(mic_name)
+        except Exception:
+            logger.debug("Failed to enumerate microphones via soundcard", exc_info=True)
+
+        # Fallback: Core Audio capture endpoints via pycaw.
+        if names:
+            return names
         if not self._backend_available:
             return set()
 
-        names: set[str] = set()
         try:
             pycaw_mod = importlib.import_module("pycaw.pycaw")
             audio_utils = getattr(pycaw_mod, "AudioUtilities")
@@ -289,8 +303,7 @@ class MicUsageMonitor:
             devices = audio_utils.GetAllDevices()
             for device in devices:
                 data_flow = getattr(device, "data_flow", None)
-                state = _enum_value(getattr(device, "state", None), default=1)
-                if not _is_capture_flow(data_flow) or state != 1:
+                if not _is_capture_flow(data_flow):
                     continue
                 names.add(_normalize_text(_get_device_display_name(device)))
         except Exception:
