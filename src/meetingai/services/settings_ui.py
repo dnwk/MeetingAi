@@ -597,7 +597,7 @@ def edit_settings_dialog(config: AppConfig) -> AppConfig | None:
 
     row_g = 0
     tk.Label(trigger_tab, text="Trigger mode", anchor="w", width=28).grid(row=row_g, column=0, padx=8, pady=4, sticky="w")
-    tk.OptionMenu(trigger_tab, trigger_mode_var, "selected_apps", "any_mic", "manual_only").grid(
+    tk.OptionMenu(trigger_tab, trigger_mode_var, "selected_apps", "specific_mic", "any_mic", "manual_only").grid(
         row=row_g, column=1, padx=8, pady=4, sticky="w"
     )
     row_g += 1
@@ -608,6 +608,15 @@ def edit_settings_dialog(config: AppConfig) -> AppConfig | None:
     apps_text = tk.Text(trigger_tab, width=40, height=6)
     apps_text.grid(row=row_g, column=1, padx=8, pady=4, sticky="w")
     apps_text.insert("1.0", "\n".join(updated.trigger.selected_apps))
+    row_g += 1
+
+    tk.Label(
+        trigger_tab,
+        text="For specific_mic mode, monitor uses Audio tab microphone sources",
+        anchor="w",
+        width=52,
+        fg="#666666",
+    ).grid(row=row_g, column=1, padx=8, pady=(0, 4), sticky="w")
     row_g += 1
 
     row_o = 0
@@ -784,6 +793,7 @@ def edit_settings_dialog(config: AppConfig) -> AppConfig | None:
 
         updated.trigger.mode = trigger_mode_var.get().strip().lower() or "selected_apps"
         updated.trigger.selected_apps = selected_apps
+        updated.trigger.selected_mic_devices = [item.strip() for item in selected_mics if item.strip()]
 
         updated.naming.template = naming_template_var.get().strip() or updated.naming.template
         updated.recording.output_dir = output_dir_var.get().strip() or updated.recording.output_dir

@@ -38,6 +38,26 @@ def _is_capture_flow(value: object) -> bool:
         return True
     return _enum_value(value, default=-1) == 1
 
+
+def _normalize_text(value: object) -> str:
+    return str(value or "").strip().lower()
+
+
+def _device_matches_keywords(device_name: str, keywords: set[str]) -> bool:
+    norm_name = _normalize_text(device_name)
+    if not norm_name or not keywords:
+        return False
+    return any(keyword in norm_name for keyword in keywords)
+
+
+def _get_device_display_name(device: object) -> str:
+    for attr in ("FriendlyName", "name", "id"):
+        value = getattr(device, attr, None)
+        norm = str(value or "").strip()
+        if norm:
+            return norm
+    return ""
+
 class MicUsageMonitor:
     def __init__(self, trigger: TriggerConfig, poll_interval_seconds: float = 2.0) -> None:
         self._trigger = trigger
@@ -49,8 +69,12 @@ class MicUsageMonitor:
         self._thread: threading.Thread | None = None
         self._active = False
         self._active_app_name = ""
+        self._active_process_name = ""
+        self._last_active_processes: set[str] = set()
         self._last_seen_active_ts = 0.0
         self._backend_available = self._check_backend_availability()
+        self._specific_mic_empty_logged = False
+        self._specific_mic_unavailable_signature = ""
 
     def set_callbacks(self, on_start: Callable[[str], None], on_stop: Callable[[], None]) -> None:
         self._on_start = on_start
@@ -86,31 +110,48 @@ class MicUsageMonitor:
                 continue
 
             active_processes = self._get_active_mic_processes()
-            active_stems = {Path(name).stem for name in active_processes}
             now = time.time()
 
             if not self._active:
-                if active_stems:
-                    app_name = sorted(active_stems)[0]
+                if active_processes:
+                    process_name = self._select_trigger_process(active_processes)
+                    app_name = Path(process_name).stem or process_name
                     self._last_seen_active_ts = now
                     self._active = True
+                    self._active_process_name = process_name
                     self._active_app_name = app_name
-                    logger.info("Monitor start trigger for %s", app_name)
+                    logger.info("Monitor start trigger for process=%s app=%s", process_name, app_name)
                     if self._on_start:
                         self._on_start(app_name)
             else:
-                # Keep recording only while the original triggering app remains active.
-                if self._active_app_name in active_stems:
+                # Keep recording only while the original triggering process remains active.
+                if self._active_process_name in active_processes:
                     self._last_seen_active_ts = now
                 else:
                     elapsed = now - self._last_seen_active_ts
                     if elapsed >= self._trigger.stop_grace_seconds:
                         self._active = False
+                        self._active_process_name = ""
                         logger.info("Monitor stop trigger after %.1f seconds", elapsed)
                         if self._on_stop:
                             self._on_stop()
 
+            self._last_active_processes = set(active_processes)
+
             time.sleep(self._poll_interval_seconds)
+
+    def _select_trigger_process(self, active_processes: set[str]) -> str:
+        if not active_processes:
+            return "unknown"
+
+        # In specific_mic mode, prefer newly appeared process to better represent
+        # the process that initiated microphone use.
+        if self._trigger.mode == "specific_mic":
+            newly_started = active_processes - self._last_active_processes
+            if newly_started:
+                return sorted(newly_started)[0]
+
+        return sorted(active_processes)[0]
 
     def _check_backend_availability(self) -> bool:
         # Use find_spec to avoid importing comtypes/pycaw on the main thread,
@@ -124,9 +165,45 @@ class MicUsageMonitor:
         if self._trigger.mode == "manual_only":
             return set()
 
-        sessions = self._get_active_capture_session_processes()
+        sessions_with_device = self._get_active_capture_sessions_with_device()
+        sessions = {proc for proc, _device_name in sessions_with_device}
 
         selected = {p.lower() for p in self._trigger.selected_apps}
+        selected_mic_keywords = {_normalize_text(item) for item in self._trigger.selected_mic_devices if _normalize_text(item)}
+
+        if self._trigger.mode == "specific_mic":
+            if not selected_mic_keywords:
+                if not self._specific_mic_empty_logged:
+                    logger.info(
+                        "specific_mic trigger mode active, but no microphone sources are selected in Audio settings; monitoring will not auto-start recording"
+                    )
+                    self._specific_mic_empty_logged = True
+                self._specific_mic_unavailable_signature = ""
+                return set()
+
+            self._specific_mic_empty_logged = False
+            available_devices = self._get_available_capture_device_names()
+            has_any_matching_device = any(
+                _device_matches_keywords(device_name, selected_mic_keywords)
+                for device_name in available_devices
+            )
+            if not has_any_matching_device:
+                signature = "|".join(sorted(selected_mic_keywords)) + "::" + "|".join(sorted(available_devices))
+                if signature != self._specific_mic_unavailable_signature:
+                    logger.info(
+                        "specific_mic trigger is idle because selected microphone sources are unavailable. selected=%s available=%s",
+                        sorted(selected_mic_keywords),
+                        sorted(available_devices),
+                    )
+                    self._specific_mic_unavailable_signature = signature
+                return set()
+
+            self._specific_mic_unavailable_signature = ""
+            return {
+                proc_name
+                for proc_name, device_name in sessions_with_device
+                if _device_matches_keywords(device_name, selected_mic_keywords)
+            }
 
         if self._trigger.mode == "selected_apps":
             # Some Windows stacks do not expose capture sessions consistently.
@@ -156,11 +233,11 @@ class MicUsageMonitor:
 
         return sessions
 
-    def _get_active_capture_session_processes(self) -> set[str]:
+    def _get_active_capture_sessions_with_device(self) -> set[tuple[str, str]]:
         if not self._backend_available:
             return set()
 
-        processes: set[str] = set()
+        sessions_with_device: set[tuple[str, str]] = set()
         try:
             pycaw_mod = importlib.import_module("pycaw.pycaw")
             audio_utils = getattr(pycaw_mod, "AudioUtilities")
@@ -174,6 +251,8 @@ class MicUsageMonitor:
                 is_capture = _is_capture_flow(data_flow)
                 if not is_capture or state != 1:
                     continue
+
+                device_name = _get_device_display_name(device)
 
                 try:
                     sessions = audio_utils.GetDeviceSessions(device.id)
@@ -192,11 +271,32 @@ class MicUsageMonitor:
                         proc_name = ""
 
                     if proc_name:
-                        processes.add(proc_name)
+                        sessions_with_device.add((proc_name, device_name))
         except Exception:
             logger.debug("Failed to query capture sessions via Core Audio", exc_info=True)
 
-        return processes
+        return sessions_with_device
+
+    def _get_available_capture_device_names(self) -> set[str]:
+        if not self._backend_available:
+            return set()
+
+        names: set[str] = set()
+        try:
+            pycaw_mod = importlib.import_module("pycaw.pycaw")
+            audio_utils = getattr(pycaw_mod, "AudioUtilities")
+
+            devices = audio_utils.GetAllDevices()
+            for device in devices:
+                data_flow = getattr(device, "data_flow", None)
+                state = _enum_value(getattr(device, "state", None), default=1)
+                if not _is_capture_flow(data_flow) or state != 1:
+                    continue
+                names.add(_normalize_text(_get_device_display_name(device)))
+        except Exception:
+            logger.debug("Failed to list capture devices for specific_mic validation", exc_info=True)
+
+        return {name for name in names if name}
 
     def _get_active_audio_session_processes(self) -> set[str]:
         if not self._backend_available:

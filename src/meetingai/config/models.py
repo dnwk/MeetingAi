@@ -7,6 +7,7 @@ from typing import Any
 class TriggerConfig:
     mode: str = "selected_apps"
     selected_apps: list[str] = field(default_factory=lambda: ["teams.exe", "zoom.exe", "chrome.exe", "msedge.exe"])
+    selected_mic_devices: list[str] = field(default_factory=list)
     start_debounce_seconds: float = 5.0
     stop_grace_seconds: float = 20.0
 

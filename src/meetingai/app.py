@@ -56,6 +56,7 @@ class MeetingAiApplication:
 
         self._config_service = ConfigService()
         self._config = self._config_service.load()
+        self._sync_specific_mic_trigger_devices()
         self._status = RuntimeStatus()
 
         self._monitor = MicUsageMonitor(self._config.trigger)
@@ -83,6 +84,14 @@ class MeetingAiApplication:
         self._icon: Optional[pystray.Icon] = None
         self._live_caption_service: Optional[LiveCaptionService] = None
         self._post_process_processes: list[mp.Process] = []
+
+    def _sync_specific_mic_trigger_devices(self) -> None:
+        # specific_mic mode is sourced from Audio-tab microphone selections.
+        self._config.trigger.selected_mic_devices = [
+            item.strip()
+            for item in self._config.recording.mic_device_hints
+            if item.strip()
+        ]
 
     def run(self) -> None:
         if self._config.summary.enabled and self._config.summary.engine.strip().lower() == "ollama":
@@ -345,6 +354,7 @@ class MeetingAiApplication:
         self._monitor.stop()
 
         self._config = updated_config
+        self._sync_specific_mic_trigger_devices()
         self._config_service.save(self._config)
 
         self._monitor = MicUsageMonitor(self._config.trigger)
