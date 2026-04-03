@@ -1,5 +1,4 @@
 import copy
-import importlib
 import threading
 import subprocess
 import sys
@@ -11,6 +10,7 @@ import os
 from typing import Callable
 
 from meetingai.config.models import AppConfig
+from meetingai.audio.devices import get_audio_device_names
 
 
 WHISPER_MODEL_OPTIONS = [
@@ -65,33 +65,7 @@ def _set_cached_ollama_model_names(endpoint: str, models: list[str]) -> None:
 
 
 def _get_audio_device_names() -> tuple[list[str], list[str]]:
-    try:
-        sc = importlib.import_module("soundcard")
-    except ImportError:
-        return ([], [])
-
-    microphones: list[str] = []
-    speakers: list[str] = []
-
-    try:
-        for mic in sc.all_microphones(include_loopback=False):
-            name = str(getattr(mic, "name", "")).strip()
-            if name:
-                microphones.append(name)
-    except Exception:
-        microphones = []
-
-    try:
-        for spk in sc.all_speakers():
-            name = str(getattr(spk, "name", "")).strip()
-            if name:
-                speakers.append(name)
-    except Exception:
-        speakers = []
-
-    # Preserve order while removing duplicates.
-    microphones = list(dict.fromkeys(microphones))
-    speakers = list(dict.fromkeys(speakers))
+    microphones, speakers = get_audio_device_names()
     global _AUDIO_DEVICE_CACHE
     _AUDIO_DEVICE_CACHE = (list(microphones), list(speakers))
     return (microphones, speakers)

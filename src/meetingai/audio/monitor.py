@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from meetingai.config.models import TriggerConfig
+from meetingai.audio.devices import get_audio_device_names
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,7 @@ def _device_matches_keywords(device_name: str, keywords: set[str]) -> bool:
     norm_name = _normalize_text(device_name)
     if not norm_name or not keywords:
         return False
-    return any(keyword in norm_name for keyword in keywords)
+    return any((keyword in norm_name) or (norm_name in keyword) for keyword in keywords)
 
 
 def _get_device_display_name(device: object) -> str:
@@ -75,6 +76,7 @@ class MicUsageMonitor:
         self._backend_available = self._check_backend_availability()
         self._specific_mic_empty_logged = False
         self._specific_mic_unavailable_signature = ""
+        self._specific_mic_fallback_signature = ""
 
     def set_callbacks(self, on_start: Callable[[str], None], on_stop: Callable[[], None]) -> None:
         self._on_start = on_start
@@ -199,11 +201,23 @@ class MicUsageMonitor:
                 return set()
 
             self._specific_mic_unavailable_signature = ""
-            return {
+            matched_processes = {
                 proc_name
                 for proc_name, device_name in sessions_with_device
                 if _device_matches_keywords(device_name, selected_mic_keywords)
             }
+            if matched_processes:
+                self._specific_mic_fallback_signature = ""
+                return matched_processes
+
+            signature = "|".join(sorted(selected_mic_keywords))
+            if signature != self._specific_mic_fallback_signature:
+                logger.info(
+                    "specific_mic matched selected devices but no mapped capture-session process is active yet. selected=%s",
+                    sorted(selected_mic_keywords),
+                )
+                self._specific_mic_fallback_signature = signature
+            return set()
 
         if self._trigger.mode == "selected_apps":
             # Some Windows stacks do not expose capture sessions consistently.
@@ -278,38 +292,8 @@ class MicUsageMonitor:
         return sessions_with_device
 
     def _get_available_capture_device_names(self) -> set[str]:
-        names: set[str] = set()
-
-        # Primary source: soundcard device list (same naming domain as Audio tab selection UI).
-        try:
-            sc_mod = importlib.import_module("soundcard")
-            for mic in sc_mod.all_microphones(include_loopback=False):
-                mic_name = _normalize_text(getattr(mic, "name", ""))
-                if mic_name:
-                    names.add(mic_name)
-        except Exception:
-            logger.debug("Failed to enumerate microphones via soundcard", exc_info=True)
-
-        # Fallback: Core Audio capture endpoints via pycaw.
-        if names:
-            return names
-        if not self._backend_available:
-            return set()
-
-        try:
-            pycaw_mod = importlib.import_module("pycaw.pycaw")
-            audio_utils = getattr(pycaw_mod, "AudioUtilities")
-
-            devices = audio_utils.GetAllDevices()
-            for device in devices:
-                data_flow = getattr(device, "data_flow", None)
-                if not _is_capture_flow(data_flow):
-                    continue
-                names.add(_normalize_text(_get_device_display_name(device)))
-        except Exception:
-            logger.debug("Failed to list capture devices for specific_mic validation", exc_info=True)
-
-        return {name for name in names if name}
+        mic_names, _speaker_names = get_audio_device_names()
+        return {_normalize_text(name) for name in mic_names if _normalize_text(name)}
 
     def _get_active_audio_session_processes(self) -> set[str]:
         if not self._backend_available:
