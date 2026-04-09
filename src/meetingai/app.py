@@ -320,15 +320,27 @@ class MeetingAiApplication:
                 with input_path.open("w", encoding="utf-8") as f:
                     json.dump(self._config.to_dict(), f, indent=2)
 
-                cmd = [
-                    sys.executable,
-                    "-m",
-                    "meetingai.services.settings_worker",
-                    "--input",
-                    str(input_path),
-                    "--output",
-                    str(output_path),
-                ]
+                if getattr(sys, "frozen", False):
+                    # In packaged builds sys.executable is MeetingAi.exe. Invoke a dedicated
+                    # worker mode so we do not start a second tray app instance.
+                    cmd = [
+                        sys.executable,
+                        "--settings-worker",
+                        "--input",
+                        str(input_path),
+                        "--output",
+                        str(output_path),
+                    ]
+                else:
+                    cmd = [
+                        sys.executable,
+                        "-m",
+                        "meetingai.services.settings_worker",
+                        "--input",
+                        str(input_path),
+                        "--output",
+                        str(output_path),
+                    ]
 
                 result = subprocess.run(cmd, check=False)
                 if result.returncode != 0:

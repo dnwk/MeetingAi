@@ -6,11 +6,11 @@ from meetingai.config.models import AppConfig
 from meetingai.services.settings_ui import edit_settings_dialog
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run MeetingAi settings dialog in isolated process")
     parser.add_argument("--input", required=True, help="Path to input config JSON")
     parser.add_argument("--output", required=True, help="Path to output config JSON")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     input_path = Path(args.input)
     output_path = Path(args.output)
