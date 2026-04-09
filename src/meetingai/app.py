@@ -1,6 +1,7 @@
 import logging
 import json
 import multiprocessing as mp
+import os
 import subprocess
 import sys
 import tempfile
@@ -331,6 +332,9 @@ class MeetingAiApplication:
                         "--output",
                         str(output_path),
                     ]
+                    worker_env = dict(os.environ)
+                    worker_env["MEETINGAI_SETTINGS_WORKER"] = "1"
+                    worker_env["MEETINGAI_RUN_MODE"] = "settings_worker"
                 else:
                     cmd = [
                         sys.executable,
@@ -341,8 +345,9 @@ class MeetingAiApplication:
                         "--output",
                         str(output_path),
                     ]
+                    worker_env = None
 
-                result = subprocess.run(cmd, check=False)
+                result = subprocess.run(cmd, check=False, env=worker_env)
                 if result.returncode != 0:
                     logger.warning("Settings worker exited with code %s", result.returncode)
                     return
