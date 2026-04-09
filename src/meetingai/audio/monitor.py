@@ -1,6 +1,7 @@
 import logging
 import importlib
 import importlib.util
+import warnings
 import threading
 import time
 from collections.abc import Callable
@@ -77,6 +78,7 @@ class MicUsageMonitor:
         self._specific_mic_empty_logged = False
         self._specific_mic_unavailable_signature = ""
         self._specific_mic_fallback_signature = ""
+        self._specific_mic_generic_fallback_signature = ""
 
     def set_callbacks(self, on_start: Callable[[str], None], on_stop: Callable[[], None]) -> None:
         self._on_start = on_start
@@ -208,7 +210,40 @@ class MicUsageMonitor:
             }
             if matched_processes:
                 self._specific_mic_fallback_signature = ""
+                self._specific_mic_generic_fallback_signature = ""
                 return matched_processes
+
+            # Some drivers/virtual microphones do not provide reliable per-device
+            # capture-session mapping. Fall back to active audio sessions so
+            # specific_mic mode can still trigger when the chosen device is available.
+            generic_sessions = self._get_active_audio_session_processes()
+            if generic_sessions:
+                if selected:
+                    fallback_sessions = {name for name in generic_sessions if name in selected}
+                    if not fallback_sessions:
+                        signature = "|".join(sorted(generic_sessions))
+                        if signature != self._specific_mic_generic_fallback_signature:
+                            logger.info(
+                                "specific_mic generic fallback skipped because no active sessions match selected_apps allowlist. sessions=%s selected_apps=%s",
+                                sorted(generic_sessions),
+                                sorted(selected),
+                            )
+                            self._specific_mic_generic_fallback_signature = signature
+                        self._specific_mic_fallback_signature = ""
+                        return set()
+                else:
+                    fallback_sessions = generic_sessions
+
+                if fallback_sessions:
+                    signature = "|".join(sorted(fallback_sessions))
+                    if signature != self._specific_mic_generic_fallback_signature:
+                        logger.info(
+                            "specific_mic falling back to active audio sessions because device-session mapping is unavailable. sessions=%s",
+                            sorted(fallback_sessions),
+                        )
+                        self._specific_mic_generic_fallback_signature = signature
+                    self._specific_mic_fallback_signature = ""
+                    return fallback_sessions
 
             signature = "|".join(sorted(selected_mic_keywords))
             if signature != self._specific_mic_fallback_signature:
@@ -217,6 +252,7 @@ class MicUsageMonitor:
                     sorted(selected_mic_keywords),
                 )
                 self._specific_mic_fallback_signature = signature
+            self._specific_mic_generic_fallback_signature = ""
             return set()
 
         if self._trigger.mode == "selected_apps":
@@ -256,7 +292,15 @@ class MicUsageMonitor:
             pycaw_mod = importlib.import_module("pycaw.pycaw")
             audio_utils = getattr(pycaw_mod, "AudioUtilities")
 
-            devices = audio_utils.GetAllDevices()
+            with warnings.catch_warnings():
+                # Some endpoints expose incomplete properties and pycaw warns while probing.
+                # This is expected on certain drivers and does not affect session detection.
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r"COMError attempting to get property .* from device",
+                    category=UserWarning,
+                )
+                devices = audio_utils.GetAllDevices()
             for device in devices:
                 data_flow = getattr(device, "data_flow", None)
                 state = _enum_value(getattr(device, "state", None), default=1)
