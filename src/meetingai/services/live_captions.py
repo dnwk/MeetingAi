@@ -433,9 +433,6 @@ class LiveCaptionOverlay:
         self._process = None
         self._queue = None
 
-    def is_running(self) -> bool:
-        return bool(self._process and self._process.is_alive())
-
 
 class LiveCaptionService:
     def __init__(self, config: TranscriptionConfig, sample_rate: int) -> None:
@@ -559,18 +556,6 @@ class LiveCaptionService:
         )
         self._model = None
 
-    def _init_parakeet_model(self) -> None:
-        model_name = (self._config.live_caption_model_name or self._config.model_name).strip() or "nvidia/parakeet-tdt-0.6b-v2"
-        prepare_parakeet_runtime()
-        try:
-            from nemo.collections.asr.models import ASRModel  # type: ignore[import-not-found]
-        except Exception as exc:
-            raise RuntimeError(
-                "Parakeet-TDT live captions require NeMo ASR. Install with: pip install nemo_toolkit[asr]"
-            ) from exc
-
-        self._model = ASRModel.from_pretrained(model_name=model_name)
-
     def _run(self) -> None:
         if self._model is None:
             return
@@ -580,7 +565,6 @@ class LiveCaptionService:
         total_processed_samples = 0
         step_seconds = 1.4 if self._engine_name in {"parakeet_tdt", "parakeet"} else 1.6
         step_samples = int(self._sample_rate * step_seconds)
-        min_flush_samples = int(self._sample_rate * 0.6)
         context_seconds = 0.3 if self._engine_name in {"parakeet_tdt", "parakeet"} else 0.4
         context_samples = int(self._sample_rate * context_seconds)
         max_pending_samples = int(self._sample_rate * 12)
@@ -719,40 +703,6 @@ class LiveCaptionService:
         except Exception:
             logger.exception("Live caption transcription failed")
             self._debug_write(f"[CHUNK {chunk_id}] ERROR transcription failed")
-
-    def _transcribe_payload_parakeet(self, audio: np.ndarray, chunk_id: int | None = None) -> None:
-        if self._model is None:
-            return
-
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp_path = Path(tmp.name)
-
-            sf.write(str(tmp_path), audio.astype(np.float32), self._sample_rate)
-            outputs = self._parakeet_transcribe_paths([str(tmp_path)])
-            if not outputs:
-                return
-
-            text = self._normalize_parakeet_output(outputs[0]).strip()
-            if not text:
-                prefix = f"[CHUNK {chunk_id}] " if chunk_id is not None else "[CHUNK] "
-                self._debug_write(f"{prefix}parakeet joined_text=<empty>")
-                return
-
-            prefix = f"[CHUNK {chunk_id}] " if chunk_id is not None else "[CHUNK] "
-            self._debug_write(f"{prefix}parakeet joined_text={text}")
-            self._emit_transcription_text(text, chunk_id=chunk_id)
-        except Exception:
-            logger.exception("Parakeet live caption transcription failed")
-            prefix = f"[CHUNK {chunk_id}] " if chunk_id is not None else "[CHUNK] "
-            self._debug_write(f"{prefix}ERROR parakeet transcription failed")
-        finally:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except Exception:
-                    logger.debug("Failed to delete temp audio file for parakeet captions", exc_info=True)
 
     def _parakeet_transcribe_paths(self, paths: list[str]) -> list[object]:
         assert self._model is not None
@@ -1060,82 +1010,6 @@ class LiveCaptionService:
         )
 
         return cleaned.strip()
-
-    def _strip_tail_overlap(self, text: str) -> str:
-        norm = " ".join(text.split())
-        if not norm:
-            return ""
-
-        tail_words = self._emitted_tail.split()
-        if not tail_words:
-            return norm
-
-        curr_words = norm.split()
-        max_overlap = min(len(tail_words), len(curr_words), 24)
-        if max_overlap <= 0:
-            return norm
-
-        tail_lower = [w.lower() for w in tail_words]
-        curr_lower = [w.lower() for w in curr_words]
-
-        for overlap in range(max_overlap, 0, -1):
-            if tail_lower[-overlap:] == curr_lower[:overlap]:
-                return " ".join(curr_words[overlap:]).strip(" ,.;:-")
-
-        return norm
-
-    def _is_near_duplicate(self, delta: str) -> bool:
-        norm = " ".join(delta.lower().split())
-        if not norm:
-            return True
-
-        if self._emitted_tail:
-            tail = self._emitted_tail.lower()
-            if len(norm) >= 28 and norm in tail:
-                return True
-
-        for prev in self._recent_lines:
-            if norm == prev:
-                return True
-            if len(norm) >= 24 and (norm in prev or prev in norm):
-                return True
-            score = difflib.SequenceMatcher(a=norm, b=prev).ratio()
-            if score >= 0.96:
-                return True
-        return False
-
-    def _extract_novel_delta(self, previous: str, current: str) -> str:
-        prev = " ".join(previous.split())
-        curr = " ".join(current.split())
-        if not curr:
-            return ""
-        if not prev:
-            return curr
-
-        prev_lower = prev.lower()
-        curr_lower = curr.lower()
-
-        if curr_lower == prev_lower:
-            return ""
-
-        # Ignore regressions where the newer decode is only a shorter subset.
-        if curr_lower in prev_lower:
-            return ""
-
-        if curr_lower.startswith(prev_lower):
-            return curr[len(prev) :].strip(" ,.;:-")
-
-        prev_words = prev.split()
-        curr_words = curr.split()
-        max_overlap = min(len(prev_words), len(curr_words), 20)
-
-        for overlap in range(max_overlap, 0, -1):
-            prev_suffix = " ".join(prev_words[-overlap:]).lower()
-            curr_prefix = " ".join(curr_words[:overlap]).lower()
-            if prev_suffix == curr_prefix:
-                return " ".join(curr_words[overlap:]).strip(" ,.;:-")
-
-        return curr
 
     def _collapse_immediate_repeated_tail(self, text: str) -> str:
         words = text.split()
